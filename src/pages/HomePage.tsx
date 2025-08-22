@@ -1,17 +1,18 @@
 import React, { useState } from 'react';
-import { Heart, Clock, Users, Calendar, QrCode, CheckCircle, Search, Play, Info, Sparkles, Activity } from 'lucide-react';
+import { Heart, Clock, Users, Calendar, QrCode, CheckCircle, Search, Play, Info, Sparkles, Activity, CalendarDays } from 'lucide-react';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { Card, CardContent, CardHeader } from '../components/ui/Card';
 import { Modal } from '../components/ui/Modal';
 import { InteractiveGuide } from '../components/InteractiveGuide';
+import { AppointmentBooking } from '../components/AppointmentBooking';
 import { LanguageSwitcher } from '../components/LanguageSwitcher';
 import { QueueWidget } from '../components/QueueWidget';
 import { Queue2DVisualization } from '../components/Queue2DVisualization';
 import { BookingForm } from '../components/BookingForm';
 import { PatientLookup } from '../components/PatientLookup';
 import { useTranslation } from '../lib/translations';
-import { BookingRequest, BookingResponse, DepartmentStats } from '../types';
+import { BookingRequest, BookingResponse, DepartmentStats, AppointmentBookingRequest } from '../types';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { generateUID } from '../lib/utils';
 import { generateQRCode, QRPayload, downloadQRCode } from '../lib/qr';
@@ -21,10 +22,12 @@ import { createPaymentIntent, confirmPayment } from '../lib/stripe';
 export const HomePage: React.FC = () => {
   const { t } = useTranslation();
   const [showBookingModal, setShowBookingModal] = useState(false);
+  const [showAppointmentModal, setShowAppointmentModal] = useState(false);
   const [showConfirmationModal, setShowConfirmationModal] = useState(false);
   const [showPatientLookup, setShowPatientLookup] = useState(false);
   const [showInteractiveGuide, setShowInteractiveGuide] = useState(false);
   const [bookingLoading, setBookingLoading] = useState(false);
+  const [appointmentLoading, setAppointmentLoading] = useState(false);
   const [bookingResult, setBookingResult] = useState<BookingResponse | null>(null);
   const [qrCodeDataURL, setQrCodeDataURL] = useState<string>('');
   const [departmentStats, setDepartmentStats] = useState<DepartmentStats[]>([]);
@@ -275,6 +278,7 @@ export const HomePage: React.FC = () => {
         .select('stn')
         .eq('visit_date', today)
         .eq('department', bookingData.department)
+        .eq('appointment_type', 'walk_in') // Only count walk-in tokens for STN
         .order('stn', { ascending: false })
         .limit(1);
 
@@ -305,6 +309,10 @@ export const HomePage: React.FC = () => {
           payment_status: bookingData.payment_mode === 'pay_now' ? 'pending' : 'pay_at_clinic',
           qr_payload: JSON.stringify(qrPayload),
           doctor_id: bookingData.doctor_id || null,
+          appointment_type: bookingData.appointment_type || 'walk_in',
+          booking_source: 'online',
+          patient_notes: bookingData.patient_notes,
+          priority_level: bookingData.priority_level || 'normal',
         })
         .select()
         .single();
@@ -317,6 +325,7 @@ export const HomePage: React.FC = () => {
         .select('stn, status')
         .eq('visit_date', today)
         .eq('department', bookingData.department);
+        .eq('appointment_type', 'walk_in'); // Only consider walk-in for queue
 
       const inServiceVisits = queueData?.filter(v => v.status === 'in_service') || [];
       const completedVisits = queueData?.filter(v => v.status === 'completed') || [];
@@ -362,6 +371,137 @@ export const HomePage: React.FC = () => {
     }
   };
 
+  const handleAppointmentBooking = async (appointmentData: AppointmentBookingRequest) => {
+    setAppointmentLoading(true);
+    setError('');
+    
+    if (!isSupabaseConfigured) {
+      setError('Database not configured. Please contact support.');
+      setAppointmentLoading(false);
+      return;
+    }
+    
+    try {
+      // Check if patient exists by phone
+      let { data: existingPatients, error: patientError } = await supabase
+        .from('patients')
+        .select('*')
+        .eq('phone', appointmentData.phone)
+        .limit(1);
+
+      if (patientError) throw patientError;
+
+      let patient = existingPatients?.[0];
+      
+      // Create new patient if doesn't exist
+      if (!patient) {
+        const uid = generateUID();
+        
+        const { data: newPatient, error: createPatientError } = await supabase
+          .from('patients')
+          .insert({
+            uid,
+            name: appointmentData.name,
+            age: appointmentData.age,
+            phone: appointmentData.phone,
+            email: appointmentData.email,
+          })
+          .select()
+          .single();
+
+        if (createPatientError) throw createPatientError;
+        patient = newPatient;
+      }
+
+      // Book the appointment slot
+      const { data: slotBooked, error: slotError } = await supabase
+        .rpc('book_appointment_slot', {
+          p_slot_id: appointmentData.slot_id,
+          p_visit_id: null // We'll update this after creating the visit
+        });
+
+      if (slotError || !slotBooked) {
+        throw new Error('Failed to book appointment slot. It may have been taken by another patient.');
+      }
+
+      // Create visit record for appointment
+      const { data: visit, error: visitError } = await supabase
+        .from('visits')
+        .insert({
+          patient_id: patient.id,
+          clinic_id: 'CLN1',
+          stn: 0, // Appointments don't use STN
+          department: appointmentData.department,
+          visit_date: appointmentData.appointment_date,
+          status: 'waiting',
+          payment_status: appointmentData.payment_mode === 'pay_now' ? 'pending' : 'pay_at_clinic',
+          qr_payload: JSON.stringify({
+            clinic: 'CLN1',
+            uid: patient.uid,
+            appointment_id: appointmentData.slot_id,
+            appointment_date: appointmentData.appointment_date,
+            appointment_time: appointmentData.appointment_time,
+            issued_at: Date.now(),
+          }),
+          doctor_id: appointmentData.doctor_id,
+          appointment_type: 'appointment',
+          appointment_slot_id: appointmentData.slot_id,
+          scheduled_time: `${appointmentData.appointment_date} ${appointmentData.appointment_time}`,
+          booking_source: 'online',
+          patient_notes: appointmentData.patient_notes,
+          priority_level: appointmentData.priority_level || 'normal',
+        })
+        .select()
+        .single();
+
+      if (visitError) throw visitError;
+
+      // Update the slot with the visit ID
+      await supabase
+        .from('appointment_slots')
+        .update({ visit_id: visit.id })
+        .eq('id', appointmentData.slot_id);
+
+      // Generate QR code for appointment
+      const qrCodeData = await generateQRCode({
+        clinic: 'CLN1',
+        uid: patient.uid,
+        stn: 0,
+        visit_date: appointmentData.appointment_date,
+        issued_at: Date.now(),
+      });
+      setQrCodeDataURL(qrCodeData);
+
+      const result: BookingResponse = {
+        uid: patient.uid,
+        visit_id: visit.id,
+        stn: 0, // Appointments don't use STN
+        department: appointmentData.department,
+        visit_date: appointmentData.appointment_date,
+        payment_status: visit.payment_status,
+        qr_payload: visit.qr_payload,
+        estimated_wait_minutes: 0, // Appointments have scheduled time
+        now_serving: 0,
+        position: 0,
+      };
+
+      setBookingResult(result);
+      setShowAppointmentModal(false);
+      
+      if (appointmentData.payment_mode === 'pay_now' && stripeEnabled) {
+        setShowStripePayment(true);
+      } else {
+        setShowConfirmationModal(true);
+      }
+
+    } catch (error) {
+      console.error('Appointment booking error:', error);
+      const errorMessage = error instanceof Error ? error.message : 'Failed to book appointment. Please try again.';
+      setError(errorMessage);
+    } finally {
+      setAppointmentLoading(false);
+    }
+  };
   const handleDownloadQR = () => {
     if (qrCodeDataURL && bookingResult) {
       downloadQRCode(qrCodeDataURL, `clinic-token-${bookingResult.stn}.png`);
@@ -585,6 +725,26 @@ export const HomePage: React.FC = () => {
             <Calendar className="mr-2 h-6 w-6" />
             {t('book_token_now')}
           </Button>
+          
+          <div className="flex flex-col sm:flex-row gap-4 justify-center mb-8">
+            <Button
+              onClick={() => setShowBookingModal(true)}
+              size="lg"
+              className="px-8 py-4 text-lg"
+            >
+              <Clock className="mr-2 h-6 w-6" />
+              Walk-in Token
+            </Button>
+            <Button
+              onClick={() => setShowAppointmentModal(true)}
+              variant="outline"
+              size="lg"
+              className="px-8 py-4 text-lg border-2 border-blue-600 text-blue-600 hover:bg-blue-600 hover:text-white"
+            >
+              <CalendarDays className="mr-2 h-6 w-6" />
+              Book Appointment
+            </Button>
+          </div>
         </div>
 
         {/* Live Queue Widget */}
@@ -641,29 +801,29 @@ export const HomePage: React.FC = () => {
           <Card className="text-center">
             <CardContent className="pt-6">
               <Clock className="h-12 w-12 text-blue-600 mx-auto mb-4" />
-              <h3 className="text-xl font-semibold text-gray-900 mb-2">{t('real_time_updates')}</h3>
+              <h3 className="text-xl font-semibold text-gray-900 mb-2">Walk-in Tokens</h3>
               <p className="text-gray-600">
-                {t('real_time_desc')}
+                Get instant tokens for today's queue. Perfect for urgent visits and same-day consultations.
               </p>
             </CardContent>
           </Card>
 
           <Card className="text-center">
             <CardContent className="pt-6">
-              <QrCode className="h-12 w-12 text-green-600 mx-auto mb-4" />
-              <h3 className="text-xl font-semibold text-gray-900 mb-2">{t('qr_check_in')}</h3>
+              <CalendarDays className="h-12 w-12 text-green-600 mx-auto mb-4" />
+              <h3 className="text-xl font-semibold text-gray-900 mb-2">Scheduled Appointments</h3>
               <p className="text-gray-600">
-                {t('qr_check_in_desc')}
+                Book appointments in advance with your preferred doctor. Choose date and time that works for you.
               </p>
             </CardContent>
           </Card>
 
           <Card className="text-center">
             <CardContent className="pt-6">
-              <Users className="h-12 w-12 text-purple-600 mx-auto mb-4" />
-              <h3 className="text-xl font-semibold text-gray-900 mb-2">{t('multiple_departments')}</h3>
+              <QrCode className="h-12 w-12 text-purple-600 mx-auto mb-4" />
+              <h3 className="text-xl font-semibold text-gray-900 mb-2">Smart QR Check-in</h3>
               <p className="text-gray-600">
-                {t('multiple_departments_desc')}
+                Quick and contactless check-in for both walk-ins and appointments using secure QR codes.
               </p>
             </CardContent>
           </Card>
@@ -744,40 +904,59 @@ export const HomePage: React.FC = () => {
       <Modal
         isOpen={showBookingModal}
         onClose={() => setShowBookingModal(false)}
-        title={t('book_your_token')}
+        title="Book Walk-in Token"
         size="lg"
       >
-        <BookingForm onSubmit={handleBookToken} loading={bookingLoading} />
+        <BookingForm onSubmit={handleBookToken} loading={bookingLoading} bookingType="walk_in" />
       </Modal>
+
+      {/* Appointment Booking Modal */}
+      <AppointmentBooking
+        isOpen={showAppointmentModal}
+        onClose={() => setShowAppointmentModal(false)}
+        onSubmit={handleAppointmentBooking}
+        loading={appointmentLoading}
+      />
 
       {/* Confirmation Modal */}
       <Modal
         isOpen={showConfirmationModal}
         onClose={() => setShowConfirmationModal(false)}
-        title={t('booking_confirmed')}
+        title={bookingResult?.stn === 0 ? 'Appointment Confirmed!' : 'Token Booking Confirmed!'}
         size="lg"
       >
         {bookingResult && (
           <div className="space-y-6">
             <div className="text-center">
               <CheckCircle className="h-16 w-16 text-green-500 mx-auto mb-4" />
-              <h3 className="text-2xl font-bold text-gray-900 mb-2">{t('booking_confirmed')}</h3>
-              <p className="text-gray-600">{t('appointment_confirmed')}</p>
+              <h3 className="text-2xl font-bold text-gray-900 mb-2">
+                {bookingResult.stn === 0 ? 'Appointment Confirmed!' : 'Token Booking Confirmed!'}
+              </h3>
+              <p className="text-gray-600">
+                {bookingResult.stn === 0 
+                  ? 'Your appointment has been scheduled successfully'
+                  : 'Your token has been booked successfully'
+                }
+              </p>
             </div>
 
             <div className="grid md:grid-cols-2 gap-6">
               <div className="space-y-4">
                 <div className="bg-gray-50 rounded-lg p-4">
-                  <h4 className="font-semibold text-gray-900 mb-3">Booking Details</h4>
+                  <h4 className="font-semibold text-gray-900 mb-3">
+                    {bookingResult.stn === 0 ? 'Appointment Details' : 'Booking Details'}
+                  </h4>
                   <div className="space-y-2 text-sm">
                     <div className="flex justify-between">
                       <span className="text-gray-600">Patient ID:</span>
                       <span className="font-medium">{bookingResult.uid}</span>
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-gray-600">Token Number:</span>
-                      <span className="font-bold text-blue-600 text-lg">{bookingResult.stn}</span>
-                    </div>
+                    {bookingResult.stn > 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">Token Number:</span>
+                        <span className="font-bold text-blue-600 text-lg">{bookingResult.stn}</span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
                       <span className="text-gray-600">Department:</span>
                       <span className="font-medium capitalize">{bookingResult.department}</span>
@@ -786,6 +965,12 @@ export const HomePage: React.FC = () => {
                       <span className="text-gray-600">Date:</span>
                       <span className="font-medium">{bookingResult.visit_date}</span>
                     </div>
+                    {bookingResult.stn === 0 && (
+                      <div className="flex justify-between">
+                        <span className="text-gray-600">Scheduled Time:</span>
+                        <span className="font-medium text-green-600">As per appointment slot</span>
+                      </div>
+                    )}
                     <div className="flex justify-between">
                       <span className="text-gray-600">Payment:</span>
                       <span className={`font-medium px-2 py-1 rounded text-xs ${
@@ -799,23 +984,25 @@ export const HomePage: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="bg-blue-50 rounded-lg p-4">
-                  <h4 className="font-semibold text-blue-900 mb-3">Queue Status</h4>
-                  <div className="space-y-2 text-sm">
-                    <div className="flex justify-between">
-                      <span className="text-blue-700">Now Serving:</span>
-                      <span className="font-bold text-blue-900">{bookingResult.now_serving}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-blue-700">Your Position:</span>
-                      <span className="font-bold text-blue-900">#{bookingResult.position}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-blue-700">Est. Wait Time:</span>
-                      <span className="font-bold text-blue-900">{bookingResult.estimated_wait_minutes} min</span>
+                {bookingResult.stn > 0 && (
+                  <div className="bg-blue-50 rounded-lg p-4">
+                    <h4 className="font-semibold text-blue-900 mb-3">Queue Status</h4>
+                    <div className="space-y-2 text-sm">
+                      <div className="flex justify-between">
+                        <span className="text-blue-700">Now Serving:</span>
+                        <span className="font-bold text-blue-900">{bookingResult.now_serving}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-blue-700">Your Position:</span>
+                        <span className="font-bold text-blue-900">#{bookingResult.position}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-blue-700">Est. Wait Time:</span>
+                        <span className="font-bold text-blue-900">{bookingResult.estimated_wait_minutes} min</span>
+                      </div>
                     </div>
                   </div>
-                </div>
+                )}
               </div>
 
               <div className="text-center">
@@ -840,7 +1027,7 @@ export const HomePage: React.FC = () => {
               <h5 className="font-semibold text-yellow-800 mb-2">{t('important_instructions')}</h5>
               <ul className="text-sm text-yellow-700 space-y-1">
                 <li>• {t('save_qr_code')}</li>
-                <li>• {t('arrive_on_time')}</li>
+                <li>• {bookingResult.stn === 0 ? 'Arrive 15 minutes before your appointment time' : t('arrive_on_time')}</li>
                 <li>• {t('show_qr_reception')}</li>
                 <li>• {t('track_live_queue')}</li>
               </ul>
@@ -855,7 +1042,7 @@ export const HomePage: React.FC = () => {
                 Close
               </Button>
               <Button onClick={() => window.location.reload()} className="flex-1">
-                Track Queue
+                {bookingResult.stn === 0 ? 'View Appointments' : 'Track Queue'}
               </Button>
             </div>
           </div>

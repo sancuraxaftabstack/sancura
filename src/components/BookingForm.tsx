@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { Calendar, Clock } from 'lucide-react';
 import { Button } from './ui/Button';
 import { Input } from './ui/Input';
 import { Select } from './ui/Select';
@@ -8,9 +9,10 @@ import { supabase } from '../lib/supabase';
 interface BookingFormProps {
   onSubmit: (data: BookingRequest) => Promise<void>;
   loading: boolean;
+  bookingType?: 'walk_in' | 'appointment';
 }
 
-export const BookingForm: React.FC<BookingFormProps> = ({ onSubmit, loading }) => {
+export const BookingForm: React.FC<BookingFormProps> = ({ onSubmit, loading, bookingType = 'walk_in' }) => {
   const [departments, setDepartments] = useState<Department[]>([]);
   const [doctors, setDoctors] = useState<Doctor[]>([]);
   const [availableDoctors, setAvailableDoctors] = useState<Doctor[]>([]);
@@ -27,8 +29,10 @@ export const BookingForm: React.FC<BookingFormProps> = ({ onSubmit, loading }) =
     medical_conditions: '',
     department: '',
     doctor_id: '',
+    appointment_type: bookingType,
     payment_mode: 'pay_at_clinic',
     notes: '',
+    priority_level: 'normal',
   });
 
   const [errors, setErrors] = useState<Partial<BookingRequest>>({});
@@ -124,6 +128,18 @@ export const BookingForm: React.FC<BookingFormProps> = ({ onSubmit, loading }) =
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6">
+      {bookingType === 'walk_in' && (
+        <div className="bg-blue-50 border border-blue-200 rounded-lg p-4">
+          <div className="flex items-center space-x-2">
+            <Clock className="h-5 w-5 text-blue-600" />
+            <div>
+              <h4 className="font-medium text-blue-900">Walk-in Token Booking</h4>
+              <p className="text-sm text-blue-700">Get your token for today's queue. Arrive at the clinic and show your QR code.</p>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <Input
           label="Full Name"
@@ -221,6 +237,40 @@ export const BookingForm: React.FC<BookingFormProps> = ({ onSubmit, loading }) =
         />
       </div>
 
+      {bookingType === 'walk_in' && (
+        <div>
+          <label className="block text-sm font-medium text-gray-700 mb-3">
+            Priority Level
+          </label>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {[
+              { value: 'normal', label: 'Normal', desc: 'Regular consultation', color: 'blue' },
+              { value: 'high', label: 'High Priority', desc: 'Urgent but not emergency', color: 'yellow' },
+              { value: 'urgent', label: 'Urgent', desc: 'Immediate attention needed', color: 'red' }
+            ].map((priority) => (
+              <label key={priority.value} className="relative">
+                <input
+                  type="radio"
+                  name="priority_level"
+                  value={priority.value}
+                  checked={formData.priority_level === priority.value}
+                  onChange={(e) => handleChange('priority_level', e.target.value)}
+                  className="sr-only"
+                />
+                <div className={`border-2 rounded-lg p-3 cursor-pointer transition-all ${
+                  formData.priority_level === priority.value
+                    ? `border-${priority.color}-500 bg-${priority.color}-50`
+                    : 'border-gray-300 hover:border-gray-400'
+                }`}>
+                  <div className="font-medium text-gray-900">{priority.label}</div>
+                  <div className="text-sm text-gray-500">{priority.desc}</div>
+                </div>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div>
         <label className="block text-sm font-medium text-gray-700 mb-3">
           Payment Mode
@@ -311,7 +361,7 @@ export const BookingForm: React.FC<BookingFormProps> = ({ onSubmit, loading }) =
         className="w-full"
         size="lg"
       >
-        Book Token
+        {bookingType === 'appointment' ? 'Book Appointment' : 'Book Token'}
       </Button>
     </form>
   );

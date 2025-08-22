@@ -36,6 +36,7 @@ export interface Visit {
   doctor?: Doctor;
   medical_history?: MedicalHistory[];
   payment_transactions?: PaymentTransaction[];
+  reminders?: AppointmentReminder[];
 }
 
 export interface Doctor {
@@ -43,10 +44,28 @@ export interface Doctor {
   name: string;
   specialization: string;
   qualification?: string;
+  degree?: string;
+  photo_url?: string;
+  bio?: string;
+  languages?: string[];
+  rating?: number;
+  total_reviews?: number;
+  department_id?: string;
+  appointment_date?: string;
+  appointment_time?: string;
+  appointment_type?: 'walk_in' | 'appointment' | 'emergency';
   experience_years: number;
   consultation_fee: number;
+  patient_notes?: string;
+  priority_level?: 'low' | 'normal' | 'high' | 'urgent';
   available_days: string[];
   available_hours: {
+export interface AppointmentBookingRequest extends BookingRequest {
+  appointment_date: string;
+  appointment_time: string;
+  appointment_type: 'appointment';
+  slot_id: string;
+}
     start: string;
     end: string;
   };
@@ -54,8 +73,77 @@ export interface Doctor {
   status: 'active' | 'inactive' | 'on_leave';
   created_at: string;
   updated_at: string;
+  department?: Department;
+  availability?: DoctorAvailability[];
+  reviews?: DoctorReview[];
 }
 
+export interface DoctorAvailability {
+  id: string;
+  doctor_id: string;
+  day_of_week: number; // 0=Sunday, 6=Saturday
+  start_time: string;
+  end_time: string;
+  break_start_time?: string;
+  break_end_time?: string;
+  is_available: boolean;
+  max_appointments_per_hour: number;
+  appointment_duration_minutes: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AppointmentSlot {
+  id: string;
+  doctor_id: string;
+  appointment_date: string;
+  start_time: string;
+  end_time: string;
+  is_booked: boolean;
+  visit_id?: string;
+  slot_type: 'appointment' | 'emergency' | 'follow_up';
+  created_at: string;
+  updated_at: string;
+  doctor?: Doctor;
+  visit?: Visit;
+}
+
+export interface DoctorLeave {
+  id: string;
+  doctor_id: string;
+  leave_date: string;
+  leave_type: 'personal' | 'medical' | 'holiday' | 'conference';
+  reason?: string;
+  is_full_day: boolean;
+  start_time?: string;
+  end_time?: string;
+  created_at: string;
+}
+
+export interface AppointmentReminder {
+  id: string;
+  visit_id: string;
+  reminder_type: 'sms' | 'email' | 'whatsapp' | 'call';
+  reminder_time: string;
+  is_sent: boolean;
+  sent_at?: string;
+  message_content?: string;
+  created_at: string;
+}
+
+export interface DoctorReview {
+  id: string;
+  doctor_id: string;
+  patient_id: string;
+  visit_id?: string;
+  rating: number; // 1-5
+  review_text?: string;
+  is_anonymous: boolean;
+  is_verified: boolean;
+  created_at: string;
+  patient?: Patient;
+  visit?: Visit;
+}
 export interface MedicalHistory {
   id: string;
   patient_uid: string;
@@ -168,6 +256,12 @@ export interface BookingResponse {
   position: number;
   doctor?: Doctor;
 }
+  appointment_type?: 'walk_in' | 'appointment' | 'emergency';
+  appointment_slot_id?: string;
+  scheduled_time?: string;
+  booking_source?: 'walk_in' | 'online' | 'phone' | 'admin';
+  patient_notes?: string;
+  priority_level?: 'low' | 'normal' | 'high' | 'urgent';
 
 export interface Analytics {
   today: {
@@ -214,6 +308,7 @@ export interface Consultation {
   completed_at?: string;
   duration_minutes?: number;
   priority_level: 'low' | 'normal' | 'high' | 'urgent';
+  appointment_slot?: AppointmentSlot;
   created_at: string;
   updated_at: string;
   doctor?: Doctor;
