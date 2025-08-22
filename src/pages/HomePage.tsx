@@ -324,7 +324,7 @@ export const HomePage: React.FC = () => {
         .from('visits')
         .select('stn, status')
         .eq('visit_date', today)
-        .eq('department', bookingData.department);
+        .eq('department', bookingData.department)
         .eq('appointment_type', 'walk_in'); // Only consider walk-in for queue
 
       const inServiceVisits = queueData?.filter(v => v.status === 'in_service') || [];
